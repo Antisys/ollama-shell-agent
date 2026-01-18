@@ -3,11 +3,11 @@ import asyncio
 import json
 import os
 import re
-import threading
-import queue
-import pexpect
 import requests
-from typing import Optional, Dict, Any
+import pyperclip
+from typing import List, Dict, Any
+from pathlib import Path
+import shlex
 
 from textual.app import App, ComposeResult, on
 from textual.containers import VerticalScroll
@@ -16,36 +16,56 @@ from textual import events
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
 MODEL = "qwen2.5-coder:7b"
-HISTORY_FILE = "gpt_shell_history.json"
 TASKS_FILE = "tasks.json"
-HEARTBEAT_INTERVAL = 4
-CMD_TIMEOUT = 12
 
 
 def ollama_generate(prompt: str, model: str = MODEL) -> str:
+    """Synchronous call to Ollama (used in a background thread)."""
     try:
+        # main request: non-stream, longer timeout
         r = requests.post(
             OLLAMA_URL,
-            json={"model": model, "prompt": prompt, "stream": False},
-            timeout=90,
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0.0},
+            },
+            timeout=300,  # bumped from 90 → 300
         )
         r.raise_for_status()
         return r.json().get("response", "").strip()
-    except Exception as e:
-        return f"[OLLAMA ERROR] {str(e)}"
-
-
-def extract_json_block(text: str) -> Optional[Dict]:
-    # Try to find the last/most complete JSON-like block
-    matches = re.findall(r"\{[\s\S]*?\}(?=\s|$)", text)
-    if not matches:
-        return None
-    for m in reversed(matches):  # try last first
+    except Exception:
+        # fallback: streaming mode
         try:
-            return json.loads(m)
-        except json.JSONDecodeError:
-            continue
-    return None
+            r = requests.post(
+                OLLAMA_URL,
+                json={
+                    "model": model,
+                    "prompt": prompt,
+                    "stream": True,
+                    "options": {"temperature": 0.0},
+                },
+                timeout=300,
+            )
+            out = []
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line.decode())
+                    if "response" in chunk:
+                        out.append(chunk["response"])
+                except:
+                    pass
+            return "".join(out).strip()
+        except Exception as e:
+            return f"[OLLAMA ERROR] {e}"
+
+
+async def ollama_generate_async(prompt: str, model: str = MODEL) -> str:
+    """Async wrapper so Ollama calls don't block the Textual event loop."""
+    return await asyncio.to_thread(ollama_generate, prompt, model)
 
 
 def save_json(path: str, data: Any):
@@ -56,34 +76,34 @@ def save_json(path: str, data: Any):
         pass
 
 
-def load_json(path: str, default=None) -> Any:
-    if not os.path.exists(path):
-        return [] if default is None else default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return [] if default is None else default
-
-
 class AIOutput(VerticalScroll):
     def __init__(self):
         super().__init__()
         self.lines: list[str] = []
 
     def compose(self) -> ComposeResult:
-        # Single Static widget to render accumulated output lines
-        yield Static("", id="output-text")
+        yield Static("", id="output-text", markup=True)
 
     def write(self, text: str) -> None:
         self.lines.append(text)
-        self.query_one("#output-text", Static).update("\n".join(self.lines[-80:]))
+        content = "\n".join(self.lines[-120:])
+        self.query_one("#output-text", Static).update(content)
         self.scroll_end(animate=False)
 
 
 class StatusBar(Static):
     def __init__(self):
-        super().__init__("[yellow]◉ OFFLINE[/]", id="status")
+        super().__init__("[yellow]◉ IDLE[/]", id="status")
+
+
+async def exec_cmd(cmd: str):
+    proc = await asyncio.create_subprocess_shell(
+        cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    return proc.returncode, out.decode(errors="ignore"), err.decode(errors="ignore")
 
 
 class GPTShellApp(App):
@@ -93,6 +113,7 @@ class GPTShellApp(App):
     }
     Header {
         background: $accent;
+        height: 1;
     }
     AIOutput {
         height: 1fr;
@@ -104,7 +125,7 @@ class GPTShellApp(App):
     Input {
         height: 3;
         border: tall orange;
-        margin: 1;
+        margin: 1 2;
         background: #21262d;
         color: #c9d1d9;
     }
@@ -118,24 +139,24 @@ class GPTShellApp(App):
     }
     Footer {
         background: $accent-darken-3;
+        height: 1;
     }
     """
 
     BINDINGS = [
         ("ctrl+c", "quit", "Quit"),
-        ("ctrl+l", "clear_log", "Clear log"),  # just for help text; key handler does the work
+        ("c", "copy_output", "Copy recent output"),
+        ("y", "copy_output", "Copy recent output"),
+        ("ctrl+l", "clear_log", "Clear log"),
     ]
 
     def __init__(self):
         super().__init__()
-        self.phase = "waiting_goal"  # waiting_goal → planning → executing → waiting_input
-        self.current_task: Optional[dict] = None
-        self.pending_user_input: Optional[asyncio.Future] = None
+        self.phase = "waiting_goal"
         self.goal: str = ""
-        self.tasks: list[dict] = []
-        self.history: list[str] = load_json(HISTORY_FILE, [])
-        self.task_queue: "queue.Queue[dict]" = queue.Queue()
-        self.bash: Optional[pexpect.spawn] = None
+        self.tasks: List[Dict[str, Any]] = []
+        self.base = Path().resolve()
+        self.is_executing: bool = False  # track if a runner is active
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -145,210 +166,170 @@ class GPTShellApp(App):
         yield Footer()
 
     async def on_mount(self) -> None:
-        # Start bash
-        self.bash = pexpect.spawn("/bin/bash", encoding="utf-8", echo=False)
-        self.bash.sendline("export PS1='\\w \\$ '")  # simple prompt
-        self.bash.expect(r"\$", timeout=3)
-
         self.output = self.query_one(AIOutput)
         self.input_box = self.query_one(Input)
         self.status = self.query_one(StatusBar)
 
-        self.output.write("[bold green]GPT Shell Agent – v0.2 fixed[/]")
-        self.output.write("[yellow]Enter your high-level goal below and press Enter[/]")
+        self.output.write("[bold green]GPT Shell Agent – Step 1b + exec + questions[/]")
+        self.output.write("[yellow]Enter a goal or a question[/]")
+        self.output.write("[dim]Tip: 'c' or 'y' copies last ~20 lines[/]")
 
-        # Start background heartbeat + worker
-        self.set_interval(HEARTBEAT_INTERVAL, self.update_heartbeat)
-        threading.Thread(target=self.worker_thread, daemon=True).start()
+        self.set_interval(4, self.update_heartbeat)
 
     def update_heartbeat(self) -> None:
-        t = "[green]◉ ALIVE[/]" if self.phase != "waiting_goal" else "[yellow]◉ WAITING GOAL[/]"
-        self.status.update(t)
+        if self.phase == "waiting_goal":
+            txt = "[yellow]◉ WAITING FOR GOAL[/]"
+        elif self.phase == "planning":
+            txt = "[cyan]◉ PLANNING[/]"
+        else:
+            txt = "[green]◉ EXECUTING[/]"
+        self.status.update(txt)
 
-    def worker_thread(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        while True:
-            task = self.task_queue.get()
-            if task is None:
-                break
-            loop.run_until_complete(self.process_one_task(task))
-
-    async def process_one_task(self, task: dict):
-        self.phase = "executing"
-        self.current_task = task
-
-        # UI updates must go through call_from_thread from this worker thread
-        self.call_from_thread(
-            self.output.write,
-            f"\n[bold cyan]Task {task['id']}:[/] {task['step']}",
-        )
-
-        last_lines = "\n".join(self.history[-4:]) if self.history else ""
-        context = {
-            "Goal": self.goal,
-            "Current step": task["step"],
-            "Recent terminal output": last_lines,
-        }
+    async def create_initial_plan(self, goal: str) -> List[Dict[str, Any]]:
+        self.phase = "planning"
+        self.status.update("[cyan]◉ PLANNING[/]")
 
         prompt = (
-            "You are an autonomous shell agent. Respond **only** with valid JSON:\n"
-            '{"cmd": "the exact command to run"}\n'
-            "Do NOT explain. Do NOT use markdown. Just the JSON object.\n\n"
-            f"Context:\n{json.dumps(context, indent=2)}\n"
-        )
-
-        response = ollama_generate(prompt)
-        cmd_obj = extract_json_block(response)
-
-        if not cmd_obj or "cmd" not in cmd_obj:
-            self.call_from_thread(
-                self.output.write,
-                "[red]→ LLM did not return valid {cmd: …} JSON[/]",
-            )
-            task["status"] = "failed"
-            self.phase = "executing"  # allow next
-            return
-
-        cmd = cmd_obj["cmd"].strip()
-        self.call_from_thread(self.output.write, f"[bold]→[/] {cmd}")
-
-        if self.is_dangerous_command(cmd):
-            self.call_from_thread(
-                self.output.write,
-                "[bold magenta]USER CONFIRMATION REQUIRED[/]",
-            )
-            self.call_from_thread(
-                self.output.write,
-                f"    Run?   [yellow]{cmd}[/]",
-            )
-            self.phase = "waiting_input"
-            self.pending_user_input = asyncio.Future()
-            fut = self.pending_user_input
-            response = await fut
-            if str(response).strip().lower() not in ("y", "yes", "run", "ok"):
-                self.call_from_thread(
-                    self.output.write,
-                    "[yellow]→ Skipped by user[/]",
-                )
-                task["status"] = "skipped"
-                self.phase = "executing"
-                return
-
-        # Execute
-        try:
-            assert self.bash is not None
-            self.bash.sendline(cmd)
-            self.bash.expect(r"\$", timeout=CMD_TIMEOUT + 5)
-            output = self.bash.before.strip()
-            if output:
-                self.call_from_thread(
-                    self.output.write,
-                    f"[dim]{output}[/]",
-                )
-            self.history.append(f"$ {cmd}\n{output}")
-        except pexpect.TIMEOUT:
-            self.call_from_thread(
-                self.output.write,
-                "[red][TIMEOUT after {}s][/red]".format(CMD_TIMEOUT),
-            )
-            self.history.append(f"$ {cmd}  → TIMEOUT")
-        except Exception as e:
-            self.call_from_thread(
-                self.output.write,
-                f"[red]Execution failed: {e}[/]",
-            )
-            self.history.append(f"$ {cmd}  → ERROR: {e}")
-
-        task["status"] = "done"
-        save_json(TASKS_FILE, self.tasks)
-        save_json(HISTORY_FILE, self.history[-200:])  # prevent unbounded growth
-
-        self.phase = "executing"
-        self.current_task = None
-
-    def is_dangerous_command(self, cmd: str) -> bool:
-        dangerous_patterns = [
-            r"^sudo\s",
-            r"pip install",
-            r"apt-get install",
-            r"dnf install",
-            r"pacman -S",
-            r"\brm\s.*-rf",
-            r"\brm -rf",
-            r":\(\)\s*{\s*:\s*|\s*:\s*}",  # fork bomb etc
-            r"\b(nano|vim|vi|micro)\b",
-            r"^dd\s",
-            r"reboot",
-            r"shutdown",
-            r"passwd",
-        ]
-        for pat in dangerous_patterns:
-            if re.search(pat, cmd, re.I):
-                return True
-        return False
-
-    async def create_initial_plan(self, goal: str) -> list[dict]:
-        prompt = (
-            "Break this goal into small, sequential, executable shell steps.\n"
-            "Return **only** a JSON list of strings:\n"
-            '["step one", "step two", ...]\n\n'
+            "You are a task planner. Break the following high-level goal into small, "
+            "sequential, executable shell commands.\n\n"
+            "Return ONLY a valid JSON array of strings.\n"
+            'Example: ["ls -la", "pwd"]\n\n'
             f"Goal: {goal}\n"
         )
-        raw = ollama_generate(prompt)
+
+        self.output.write("[dim]Asking LLM to plan...[/]")
+
+        # NON-BLOCKING: call Ollama in a background thread
+        raw = await ollama_generate_async(prompt)
+
+        cleaned = raw.strip()
+        if cleaned.startswith("```json"):
+            cleaned = cleaned.split("```json", 1)[1].split("```", 1)[0].strip()
+        elif cleaned.startswith("```"):
+            cleaned = cleaned.split("```", 2)[1].strip()
+
         try:
-            steps = json.loads(raw)
+            steps = json.loads(cleaned)
             if not isinstance(steps, list):
-                steps = [goal]
-        except Exception:
+                steps = []
+        except:
             steps = [goal]
 
-        tasks = [
-            {"id": i + 1, "step": s.strip(), "status": "pending"}
-            for i, s in enumerate(steps)
+        # Append new tasks after existing ones
+        start_id = len(self.tasks) + 1
+        new_tasks = [
+            {"id": start_id + i, "step": s.strip(), "status": "pending"}
+            for i, s in enumerate(steps) if s.strip()
         ]
-        save_json(TASKS_FILE, tasks)
-        return tasks
+
+        self.tasks.extend(new_tasks)
+        save_json(TASKS_FILE, self.tasks)
+
+        self.output.write(f"[green]Planned {len(new_tasks)} steps:[/]")
+        for t in new_tasks:
+            self.output.write(f"  {t['id']}. {t['step']}")
+        self.output.write("─" * 60)
+
+        self.phase = "executing"
+
+        # Start runner only if one is not already active
+        if not self.is_executing and self.tasks:
+            self.is_executing = True
+            asyncio.create_task(self.run_tasks())
+
+        return new_tasks
+
+    async def run_tasks(self):
+        for t in self.tasks:
+            if t.get("status") != "pending":
+                continue
+
+            step = t["step"]
+
+            toks = shlex.split(step)
+            for tok in toks:
+                p = Path(tok)
+                if p.exists() and p.is_dir():
+                    if self.base not in p.resolve().parents and p.resolve() != self.base:
+                        self.output.write(f"[yellow]Outside project folder: {p} — allow? (y/n)[/]")
+                        # Pause execution; phase stays executing; is_executing stays True
+                        return
+
+            self.output.write(f"[cyan]$ {step}[/]")
+            code, out, err = await exec_cmd(step)
+
+            if out:
+                for line in out.rstrip().splitlines():
+                    self.output.write(line)
+            if err:
+                for line in err.rstrip().splitlines():
+                    self.output.write(f"[red]{line}[/]")
+
+            t["status"] = "done" if code == 0 else "error"
+            save_json(TASKS_FILE, self.tasks)
+
+        # Finished all pending tasks
+        self.is_executing = False
+        self.phase = "waiting_goal"
+        self.status.update("[yellow]◉ WAITING FOR NEXT GOAL[/]")
 
     @on(Input.Submitted, "#input")
-    async def on_input(self, event: events.Event) -> None:
+    async def on_input_submitted(self, event: events.Event) -> None:
         value = event.value.strip()
         if not value:
             return
 
         self.output.write(f"[bold blue]You:[/] {value}")
-        self.query_one(Input).value = ""
+        self.input_box.value = ""
 
-        if self.phase == "waiting_goal":
-            self.goal = value.strip()
-            self.output.write(f"[green]Goal set:[/] {self.goal}")
-            self.phase = "planning"
+        low = value.lower()
 
-            if not load_json(TASKS_FILE):
-                self.tasks = await self.create_initial_plan(self.goal)
+        # Handle y/n for outside-project-folder confirmation
+        if self.phase != "waiting_goal" and low in ("y", "n"):
+            if low == "y":
+                asyncio.create_task(self.run_tasks())
             else:
-                self.tasks = load_json(TASKS_FILE)
+                self.output.write("[red]Cancelled[/]")
+                self.phase = "waiting_goal"
+                self.is_executing = False
+                self.status.update("[yellow]◉ WAITING FOR NEXT GOAL[/]")
+            return
 
-            for task in self.tasks:
-                if task["status"] == "pending":
-                    self.task_queue.put(task)
+        # Question handling (works in all phases)
+        question_like = any(
+            w in low for w in [
+                "what", "why", "how", "explain", "analyze", "describe",
+                "interpret", "tell me", "show me", "?", "meaning", "purpose"
+            ]
+        )
+        if question_like:
+            self.output.write("[dim]Querying LLM...[/]")
+            # NON-BLOCKING: background thread for LLM
+            ans = await ollama_generate_async(value)
+            self.output.write(ans)
+            return
 
-            self.output.write(f"[dim]→ {len(self.tasks)} tasks loaded/planned[/]")
+        # Otherwise: treat as a new goal even if tasks are already running
+        self.goal = value
+        self.output.write(f"[green]Goal added:[/] {self.goal}")
+        asyncio.create_task(self.create_initial_plan(self.goal))
 
-        elif self.phase == "waiting_input" and self.pending_user_input:
-            fut = self.pending_user_input
-            self.pending_user_input = None
-            fut.set_result(value)
-
-    async def key_ctrl_l(self, event: events.Key) -> None:
+    async def action_clear_log(self) -> None:
         self.query_one(AIOutput).lines.clear()
         self.query_one(AIOutput).write("[dim]Log cleared[/]")
 
-    async def on_shutdown(self):
-        if self.bash and self.bash.isalive():
-            self.bash.sendintr()
-            self.bash.terminate(force=True)
+    def action_copy_output(self) -> None:
+        if not self.output.lines:
+            return
+        recent = "\n".join(self.output.lines[-20:]).strip()
+        if not recent:
+            return
+        try:
+            pyperclip.copy(recent)
+        except:
+            pass
 
 
 if __name__ == "__main__":
     GPTShellApp().run()
+
