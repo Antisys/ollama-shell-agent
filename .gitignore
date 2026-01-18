@@ -1,0 +1,23 @@
+# Python / virtual environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+
+# Textual / app temporary files
+*.log
+*.bak
+*.swp
+*~
+
+# History / data files we usually don't want in git
+gpt_shell_history.json
+tasks.json
+.shell_history.json
+
+# General OS / editor junk
+.DS_Store
+Thumbs.db
