@@ -297,8 +297,7 @@ class GPTShellApp(App):
             self.pending_user_input = None
             fut.set_result(value)
 
-    @on(events.Key, key="ctrl+l")
-    async def clear_log(self):
+    async def key_ctrl_l(self, event: events.Key) -> None:
         self.query_one(AIOutput).lines.clear()
         self.query_one(AIOutput).write("[dim]Log cleared[/]")
 
