@@ -21,12 +21,13 @@ TASKS_FILE = "tasks.json"
 HEARTBEAT_INTERVAL = 4
 CMD_TIMEOUT = 12
 
+
 def ollama_generate(prompt: str, model: str = MODEL) -> str:
     try:
         r = requests.post(
             OLLAMA_URL,
             json={"model": model, "prompt": prompt, "stream": False},
-            timeout=90
+            timeout=90,
         )
         r.raise_for_status()
         return r.json().get("response", "").strip()
@@ -36,7 +37,7 @@ def ollama_generate(prompt: str, model: str = MODEL) -> str:
 
 def extract_json_block(text: str) -> Optional[Dict]:
     # Try to find the last/most complete JSON-like block
-    matches = re.findall(r'\{[\s\S]*?\}(?=\s|$)', text)
+    matches = re.findall(r"\{[\s\S]*?\}(?=\s|$)", text)
     if not matches:
         return None
     for m in reversed(matches):  # try last first
@@ -51,18 +52,18 @@ def save_json(path: str, data: Any):
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
-    except:
+    except Exception:
         pass
 
 
-def load_json(path: str, default=[]) -> Any:
+def load_json(path: str, default=None) -> Any:
     if not os.path.exists(path):
-        return default
+        return [] if default is None else default
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except:
-        return default
+    except Exception:
+        return [] if default is None else default
 
 
 class AIOutput(VerticalScroll):
@@ -74,7 +75,7 @@ class AIOutput(VerticalScroll):
         # Single Static widget to render accumulated output lines
         yield Static("", id="output-text")
 
-    def write(self, text: str):
+    def write(self, text: str) -> None:
         self.lines.append(text)
         self.query_one("#output-text", Static).update("\n".join(self.lines[-80:]))
         self.scroll_end(animate=False)
@@ -122,19 +123,19 @@ class GPTShellApp(App):
 
     BINDINGS = [
         ("ctrl+c", "quit", "Quit"),
-        ("ctrl+l", "clear_log", "Clear log"),
+        ("ctrl+l", "clear_log", "Clear log"),  # just for help text; key handler does the work
     ]
 
     def __init__(self):
         super().__init__()
-        self.phase = "waiting_goal"           # waiting_goal → planning → executing → waiting_input
+        self.phase = "waiting_goal"  # waiting_goal → planning → executing → waiting_input
         self.current_task: Optional[dict] = None
         self.pending_user_input: Optional[asyncio.Future] = None
         self.goal: str = ""
         self.tasks: list[dict] = []
         self.history: list[str] = load_json(HISTORY_FILE, [])
-        self.task_queue = queue.Queue()
-        self.bash: pexpect.spawn = None
+        self.task_queue: "queue.Queue[dict]" = queue.Queue()
+        self.bash: Optional[pexpect.spawn] = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -144,8 +145,9 @@ class GPTShellApp(App):
         yield Footer()
 
     async def on_mount(self) -> None:
+        # Start bash
         self.bash = pexpect.spawn("/bin/bash", encoding="utf-8", echo=False)
-        self.bash.sendline("export PS1='\\w \\$ '")  # try to force simple prompt
+        self.bash.sendline("export PS1='\\w \\$ '")  # simple prompt
         self.bash.expect(r"\$", timeout=3)
 
         self.output = self.query_one(AIOutput)
@@ -159,11 +161,11 @@ class GPTShellApp(App):
         self.set_interval(HEARTBEAT_INTERVAL, self.update_heartbeat)
         threading.Thread(target=self.worker_thread, daemon=True).start()
 
-    def update_heartbeat(self):
+    def update_heartbeat(self) -> None:
         t = "[green]◉ ALIVE[/]" if self.phase != "waiting_goal" else "[yellow]◉ WAITING GOAL[/]"
         self.status.update(t)
 
-    def worker_thread(self):
+    def worker_thread(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         while True:
@@ -176,7 +178,11 @@ class GPTShellApp(App):
         self.phase = "executing"
         self.current_task = task
 
-        await self.output.write(f"\n[bold cyan]Task {task['id']}:[/] {task['step']}")
+        # UI updates must go through call_from_thread from this worker thread
+        self.call_from_thread(
+            self.output.write,
+            f"\n[bold cyan]Task {task['id']}:[/] {task['step']}",
+        )
 
         last_lines = "\n".join(self.history[-4:]) if self.history else ""
         context = {
@@ -187,9 +193,7 @@ class GPTShellApp(App):
 
         prompt = (
             "You are an autonomous shell agent. Respond **only** with valid JSON:\n"
-            "```json\n"
-            "{\"cmd\": \"the exact command to run\"}\n"
-            "```\n"
+            '{"cmd": "the exact command to run"}\n'
             "Do NOT explain. Do NOT use markdown. Just the JSON object.\n\n"
             f"Context:\n{json.dumps(context, indent=2)}\n"
         )
@@ -198,40 +202,62 @@ class GPTShellApp(App):
         cmd_obj = extract_json_block(response)
 
         if not cmd_obj or "cmd" not in cmd_obj:
-            await self.output.write("[red]→ LLM did not return valid {cmd: …} JSON[/]")
+            self.call_from_thread(
+                self.output.write,
+                "[red]→ LLM did not return valid {cmd: …} JSON[/]",
+            )
             task["status"] = "failed"
             self.phase = "executing"  # allow next
             return
 
         cmd = cmd_obj["cmd"].strip()
-        await self.output.write(f"[bold]→[/] {cmd}")
+        self.call_from_thread(self.output.write, f"[bold]→[/] {cmd}")
 
         if self.is_dangerous_command(cmd):
-            await self.output.write("[bold magenta]USER CONFIRMATION REQUIRED[/]")
-            await self.output.write(f"    Run?   [yellow]{cmd}[/]")
+            self.call_from_thread(
+                self.output.write,
+                "[bold magenta]USER CONFIRMATION REQUIRED[/]",
+            )
+            self.call_from_thread(
+                self.output.write,
+                f"    Run?   [yellow]{cmd}[/]",
+            )
             self.phase = "waiting_input"
             self.pending_user_input = asyncio.Future()
             fut = self.pending_user_input
             response = await fut
             if str(response).strip().lower() not in ("y", "yes", "run", "ok"):
-                await self.output.write("[yellow]→ Skipped by user[/]")
+                self.call_from_thread(
+                    self.output.write,
+                    "[yellow]→ Skipped by user[/]",
+                )
                 task["status"] = "skipped"
                 self.phase = "executing"
                 return
 
         # Execute
         try:
+            assert self.bash is not None
             self.bash.sendline(cmd)
             self.bash.expect(r"\$", timeout=CMD_TIMEOUT + 5)
             output = self.bash.before.strip()
             if output:
-                await self.output.write(f"[dim]{output}[/]")
+                self.call_from_thread(
+                    self.output.write,
+                    f"[dim]{output}[/]",
+                )
             self.history.append(f"$ {cmd}\n{output}")
         except pexpect.TIMEOUT:
-            await self.output.write("[red][TIMEOUT after {}s][/red]".format(CMD_TIMEOUT))
+            self.call_from_thread(
+                self.output.write,
+                "[red][TIMEOUT after {}s][/red]".format(CMD_TIMEOUT),
+            )
             self.history.append(f"$ {cmd}  → TIMEOUT")
         except Exception as e:
-            await self.output.write(f"[red]Execution failed: {e}[/]")
+            self.call_from_thread(
+                self.output.write,
+                f"[red]Execution failed: {e}[/]",
+            )
             self.history.append(f"$ {cmd}  → ERROR: {e}")
 
         task["status"] = "done"
@@ -243,9 +269,19 @@ class GPTShellApp(App):
 
     def is_dangerous_command(self, cmd: str) -> bool:
         dangerous_patterns = [
-            r"^sudo\s", r"pip install", r"apt-get install", r"dnf install", r"pacman -S",
-            r"\brm\s.*-rf", r"\brm -rf", r":\(\)\s*{\s*:\s*|\s*:\s*}",  # fork bomb etc
-            r"\b(nano|vim|vi|micro)\b", r"^dd\s", r"reboot", r"shutdown", r"passwd"
+            r"^sudo\s",
+            r"pip install",
+            r"apt-get install",
+            r"dnf install",
+            r"pacman -S",
+            r"\brm\s.*-rf",
+            r"\brm -rf",
+            r":\(\)\s*{\s*:\s*|\s*:\s*}",  # fork bomb etc
+            r"\b(nano|vim|vi|micro)\b",
+            r"^dd\s",
+            r"reboot",
+            r"shutdown",
+            r"passwd",
         ]
         for pat in dangerous_patterns:
             if re.search(pat, cmd, re.I):
@@ -256,7 +292,7 @@ class GPTShellApp(App):
         prompt = (
             "Break this goal into small, sequential, executable shell steps.\n"
             "Return **only** a JSON list of strings:\n"
-            "[\"step one\", \"step two\", ...]\n\n"
+            '["step one", "step two", ...]\n\n'
             f"Goal: {goal}\n"
         )
         raw = ollama_generate(prompt)
@@ -264,10 +300,13 @@ class GPTShellApp(App):
             steps = json.loads(raw)
             if not isinstance(steps, list):
                 steps = [goal]
-        except:
+        except Exception:
             steps = [goal]
 
-        tasks = [{"id": i+1, "step": s.strip(), "status": "pending"} for i, s in enumerate(steps)]
+        tasks = [
+            {"id": i + 1, "step": s.strip(), "status": "pending"}
+            for i, s in enumerate(steps)
+        ]
         save_json(TASKS_FILE, tasks)
         return tasks
 
