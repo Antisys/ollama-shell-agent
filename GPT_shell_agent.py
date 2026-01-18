@@ -112,7 +112,7 @@ class GPTShellApp(App):
         padding-right: 2;
     }
     Footer {
-        background: $accent-dark;
+        background: $accent-darken-3;
     }
     """
 
