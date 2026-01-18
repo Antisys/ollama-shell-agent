@@ -70,9 +70,13 @@ class AIOutput(VerticalScroll):
         super().__init__()
         self.lines: list[str] = []
 
+    def compose(self) -> ComposeResult:
+        # Single Static widget to render accumulated output lines
+        yield Static("", id="output-text")
+
     def write(self, text: str):
         self.lines.append(text)
-        self.query_one(Static).update("\n".join(self.lines[-80:]))
+        self.query_one("#output-text", Static).update("\n".join(self.lines[-80:]))
         self.scroll_end(animate=False)
 
 
